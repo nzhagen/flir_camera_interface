@@ -9,8 +9,7 @@
 ## 5. Make another version of the interface based on two cameras operating simultaneously. Nice for UV-VIS or VIS-NIR dual camera use.
 
 from PyQt5.QtCore import QTimer, Qt, QRect
-from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QKeySequence, QIcon, QColor, QFont, QImage, QPixmap, QPainter
+from PyQt5.QtGui import QKeySequence, QIcon, QColor, QFont, QImage, QPixmap, QPainter, QGuiApplication
 from PyQt5.QtWidgets import (QApplication, QButtonGroup, QMainWindow, QSizePolicy, QWidget, QVBoxLayout, QMenuBar, QStatusBar,
                              QHBoxLayout, QAction, QDialog, QFrame, QFileDialog, QGroupBox, QRadioButton, QGridLayout,
                              QTabWidget, QLabel, QCheckBox, QSpinBox, QPlainTextEdit, QMessageBox, QErrorMessage,
@@ -36,7 +35,8 @@ from numpy import (pi, array, asarray, linspace, indices, amin, amax, sqrt, exp,
 numpy.seterr(all='raise')
 numpy.seterr(invalid='ignore')
 
-import struct, time, os, sys
+import struct, time, os, sys, traceback
+import skimage as ski
 from glob import glob
 try:
     from imageio.v2 import imread, imsave
@@ -55,6 +55,19 @@ this_folder = os.path.dirname(os.path.realpath(__file__))
 print('this_folder=', this_folder)
 sys.path.append(this_folder + '/devices/')
 
+## ===========================================================================================================
+def exception_hook(exc_type, exc_value, exc_tb):
+    """Catch unhandled exceptions and log/display them."""
+    # Format the traceback into a string
+    tb = ''.join(traceback.format_exception(exc_type, exc_value, exc_tb))
+    print("Unhandled exception caught:", tb, file=sys.stderr)
+    
+    # Optional: Show a visual popup dialog if the GUI is running
+    if QApplication.instance():
+        QMessageBox.critical(None, "Application Error", tb)
+        
+    sys.exit(1)
+    
 ## ===========================================================================================================
 class MPLCanvas(FigureCanvas):
     def __init__(self, noaxis=False):
@@ -120,10 +133,40 @@ class CustomDialog(QDialog):
         self.setLayout(self.layout)
 
 ## ===========================================================================================================
+class ProjectorWindow(QMainWindow):
+    """The independent window that will be moved to the projector screen."""
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Projector Display")
+        
+        # In PyQt5, flags are joined using the bitwise OR operator '|' from the root Qt namespace
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        
+        # Main label to hold your second image
+        self.image_label = QLabel("No Image Loaded")
+        self.image_label.setAlignment(Qt.AlignCenter)
+        self.image_label.setStyleSheet("background-color: black; color: white;") # Prevent light bleed
+        self.setCentralWidget(self.image_label)
+        return
+
+    def update_image(self, pixmap: QPixmap):
+        """Call this method to update the image sent to the projector."""
+        # Scale the pixmap smoothly to fit the projector's resolution
+        scaled_pixmap = pixmap.scaled(
+            self.size(), 
+            Qt.KeepAspectRatio, 
+            Qt.SmoothTransformation
+        )
+        self.image_label.setPixmap(scaled_pixmap)
+        self.image_label.repaint()
+        return
+        
+## ===========================================================================================================
 class MainWindow(QMainWindow):
-    def __init__(self, gui_height=None, gui_width=None, parent=None):
+    def __init__(self, app, gui_height=None, gui_width=None, parent=None):
         super(MainWindow, self).__init__(parent)
         #self.showMaximized()
+        self.app = app
         self.gui_height = gui_height
         self.gui_width = gui_width
 
@@ -148,9 +191,13 @@ class MainWindow(QMainWindow):
         self.autoscale_brightness = True        ## whether to automatically scale the display so the darkest pixel is black and the brightest is white
         self.ncameras = 0           ## Number of cameras connected here (normally 0 or 1)
         self.has_fpp = False        ## Is a projector activated for fringe projection profilometry (FPP)?
+        self.has_lpp = False        ## Is a projector activated for line projection profilometry (LPP)?
         self.has_lctf = False       ## Is a liquid-crystal tunable filter (LCTF) activated?
         self.has_motor = False      ## Is the Thorlabs rotational motor activated?
-
+        self.abort_process = False  ## If the user hits the ESC key during a processing sequence, then abort
+        self.projector_win = None   ## Reference to the projector window
+        self.timer = QTimer()
+        
         if (self.binning > 1):
             print(f'Binning is set to {self.binning}...')
 
@@ -358,13 +405,22 @@ class MainWindow(QMainWindow):
         #self.cropping_hlt.addWidget(self.cropping_spinbox)         ## disabled until I get the function working
 
         self.fpp_hlt = QHBoxLayout()
-        self.activate_fpp_button = QPushButton('Activate FPP')
-        self.activate_fpp_button.clicked.connect(self.activate_projector)
-        self.save_fppdata_button = QPushButton('Save FPP Dataset')
-        self.save_fppdata_button.clicked.connect(self.collect_fpp_imageset)
+        self.activate_fpp_button = QPushButton('Activate FringePP')
+        self.activate_fpp_button.clicked.connect(self.activate_fringepp_projector)
+        self.save_fppdata_button = QPushButton('Save FringePP Dataset')
+        self.save_fppdata_button.clicked.connect(self.collect_fringepp_imageset)
         self.save_fppdata_button.setEnabled(False)       ## disabled the button until FPP is activated
         self.fpp_hlt.addWidget(self.activate_fpp_button)
         self.fpp_hlt.addWidget(self.save_fppdata_button)
+
+        self.lpp_hlt = QHBoxLayout()
+        self.activate_lpp_button = QPushButton('Activate LinePP')
+        self.activate_lpp_button.clicked.connect(self.activate_linepp_projector)
+        self.save_lppdata_button = QPushButton('Save LinePP Dataset')
+        self.save_lppdata_button.clicked.connect(self.collect_linepp_imageset)
+        self.save_lppdata_button.setEnabled(False)       ## disabled the button until LPP is activated
+        self.lpp_hlt.addWidget(self.activate_lpp_button)
+        self.lpp_hlt.addWidget(self.save_lppdata_button)
 
         self.lctf_hlt = QHBoxLayout()
         self.activate_lctf_button = QPushButton('Activate LCTF')
@@ -406,6 +462,7 @@ class MainWindow(QMainWindow):
         self.vlt2.addLayout(self.cropping_hlt)
         self.vlt2.addLayout(self.autoexp_hlt)
         self.vlt2.addLayout(self.fpp_hlt)
+        self.vlt2.addLayout(self.lpp_hlt)
         self.vlt2.addLayout(self.lctf_hlt)
         self.vlt2.addLayout(self.motor_hlt)
         self.vlt2.addLayout(self.textbox_vlt)
@@ -465,10 +522,6 @@ class MainWindow(QMainWindow):
 
             # Release system instance
             self.camera_system.ReleaseInstance()
-
-        ## Close the monitor/projector/SLM object.
-        if self.has_fpp:
-            self.slm.close()
 
         ## Close the monitor/projector/SLM object.
         if self.has_lctf:
@@ -731,6 +784,7 @@ class MainWindow(QMainWindow):
 
         if verbose:
             self.outputbox.appendPlainText(f'Saving "{filename}"')
+            QApplication.processEvents()  ## Forces immediate UI redraw -- needed for updating outputbox when in a loop
 
         ## Currently I don't have saving to *.raw format working for single frames. Redirect to these to *.tif.
 
@@ -1055,54 +1109,53 @@ class MainWindow(QMainWindow):
         return
 
     ## ===================================
-    def activate_projector(self):
+    def activate_fringepp_projector(self):
         if self.has_fpp:
             return
 
-        from device_projector import fpp_projector
-
-        try:
-            self.fpp_projector_obj = fpp_projector()
-            self.proj = self.fpp_projector_obj.proj
-        except ValueError as err:
-            self.outputbox.appendPlainText(f'Error: {err}')
-            return
-
+        self.activate_projector()
         self.fpp_nphases = 4            ## the number of pattern images to use for estimating phase
         self.fpp_nfringes = 16          ## the number of fringes to project across the image
         self.fpp_phasenum = 0           ## the number of the current projection pattern (from 0 to [1-self.nphases])
 
         ## Ask for the pixel dimensions of the monitor/projector/SLM display.
-        self.outputbox.appendPlainText(f'Projecting an ({self.fpp_projector_obj.Nx},{self.fpp_projector_obj.Ny}) image.')
+        self.outputbox.appendPlainText(f'Projecting an ({self.Px},{self.Py}) image.')
 
         ## Make a set of coordinates for generating the fringe patterns for projection.
-        (self.proj_xcoord,self.proj_ycoord) = indices((self.fpp_projector_obj.Nx,self.fpp_projector_obj.Ny))
+        (self.proj_xcoord,self.proj_ycoord) = indices((self.Px,self.Py))
+        self.pattern = zeros((self.Px,self.Py,3), 'uint8')
 
-        self.update_projector_pattern()
+        self.update_fringepp_pattern()
+        self.fpp_phasenum = 0           ## reset the pattern to zero after the initial update
         self.has_fpp = True
         self.save_fppdata_button.setEnabled(True)
 
         return
 
     ## ===================================
-    def update_projector_pattern(self):
+    def update_fringepp_pattern(self):
         ## If the current phase is equal to "nphases" then this is the same thing as setting it to zero.
         if (self.fpp_phasenum >= self.fpp_nphases):
             self.fpp_phasenum = 0
 
-        k = 2.0 * pi * self.fpp_nfringes / self.fpp_projector_obj.Ny
+        k = 2.0 * pi * self.fpp_nfringes / self.Py
         phi_shift = 2.0 * pi * self.fpp_phasenum / self.fpp_nphases
 
         ## Generate the sinusoidal fringe pattern. Note that this has to be uint8.
-        self.proj_img = uint8(rint(255.0*(0.5 + 0.5*cos(k*self.proj_ycoord + phi_shift))))
+        self.pattern[:,:,0] = uint8(rint(255.0*(0.5 + 0.5*cos(k*self.proj_ycoord + phi_shift))))
+        self.pattern[:,:,1] = uint8(rint(255.0*(0.5 + 0.5*cos(k*self.proj_ycoord + phi_shift))))
+        self.pattern[:,:,2] = uint8(rint(255.0*(0.5 + 0.5*cos(k*self.proj_ycoord + phi_shift))))
 
         ## Send this image to the monitor/projector/SLM.
-        self.fpp_projector_obj.project_pattern(self.proj_img)
+        q_image = QImage(self.pattern.data, self.pattern.shape[1], self.pattern.shape[0], self.pattern.strides[0], QImage.Format_RGB888).copy()
+        pixmap = QPixmap.fromImage(q_image)
+        self.projector_win.update_image(pixmap)
+        self.fpp_phasenum += 1
 
         return
 
     ## ===================================
-    def collect_fpp_imageset(self):
+    def collect_fringepp_imageset(self):
         file_dir = self.file_dir_editbox.text()
         if file_dir and (file_dir[-1] not in ('/','\\')):
             file_dir += '/'
@@ -1110,24 +1163,164 @@ class MainWindow(QMainWindow):
         file_suffix = self.file_suffix_editbox.text()
 
         for n in range(self.fpp_nphases):
-            self.fpp_phasenum = n
+            if self.abort_process:
+                self.abort_process = False
+                return
             phasevalue_deg = int(rint(360.0 * self.fpp_phasenum / self.fpp_nphases))
-            self.update_projector_pattern()
+            filename = f'{file_dir}{file_prefix}_{phasevalue_deg:03}.{file_suffix}'
+
+            self.update_fringepp_pattern()
+            self.timer.start(100)      ## similar to time.sleep(100) but doesn't block the GUI
             img = self.capture_image(1)
+            self.timer.start(100)      ## similar to time.sleep(100) but doesn't block the GUI
             if img is None:
                 self.outputbox.appendPlainText(f'Failed to collect an image!')
                 return
             else:
                 self.image = img
 
-            filename = f'{file_dir}{file_prefix}_{phasevalue_deg:03}.{file_suffix}'
             self.fileSave(filename)
+            #self.timer.start(100)      ## similar to time.sleep(100) but doesn't block the GUI
 
         ## Return to the phase zero position.
         self.fpp_phasenum = 0
-        self.update_projector_pattern()
+        self.update_fringepp_pattern()
         self.outputbox.appendPlainText(f'FPP image collection is complete.')
 
+        return
+
+    ## ===================================
+    def activate_projector(self):
+        ## Get available screens. Ensure the projector (secondary screen) exists.
+        screens = QGuiApplication.screens()
+        if len(screens) > 1:
+            print(f"Main Screen: Name='{screens[0].name()}' Geometry={screens[0].geometry()}")
+            print(f"Projector Screen: Name='{screens[1].name()}' Geometry={screens[1].geometry()}")
+        else:
+            self.outputbox.appendPlainText('Cannot locate the second screen. Aborting...')
+            self.outputbox.appendPlainText('Make sure your screen display setup is not mirroring. Aborting...')
+            return
+
+        self.projector_screen = screens[1] 
+        if not self.projector_win:
+            self.projector_win = ProjectorWindow()
+            
+        ## In PyQt5, use show() or createWinId() first to ensure the window handle exists.
+        ## Then bind the window to the target screen's window handle.
+        self.projector_win.show() 
+        if self.projector_win.windowHandle():
+            self.projector_win.windowHandle().setScreen(self.projector_screen)
+        
+        ## Move the window to the physical coordinates of the secondary screen.
+        screen_geometry = self.projector_screen.geometry()
+        self.Px = screen_geometry.height()
+        self.Py = screen_geometry.width()
+        self.projector_win.setGeometry(screen_geometry)
+        
+        ## Set the projector to display at full screen.
+        self.projector_win.showFullScreen()
+        return
+        
+    ## ===================================
+    def activate_linepp_projector(self):
+        if self.has_lpp:
+            return
+            
+        self.activate_projector()
+        self.linewidth = 10 #2          ## the width of the lines in projector pixels
+        self.line_direction = ['vertical','horizontal'][0]
+        self.linepp_stepsize = 10 #10    ## how many pixels to step to the next line
+        self.linepp_current_idx = 0
+        self.start_pix = 0
+
+        if (self.line_direction == 'vertical'):
+            self.linepp_max_idx = -self.linewidth + int((self.Py - self.start_pix) / self.linepp_stepsize)
+        if (self.line_direction == 'horizontal'):
+            self.linepp_max_idx = -self.linewidth + int((self.Px - self.start_pix) / self.linepp_stepsize)
+
+        ## Make a set of coordinates for generating the fringe patterns for projection.
+        self.outputbox.appendPlainText(f'Projecting an ({self.Px},{self.Py}) image.')
+        (self.proj_xcoord,self.proj_ycoord) = indices((self.Px,self.Py))
+
+        self.update_linepp_pattern()
+        self.has_lpp = True
+        self.save_lppdata_button.setEnabled(True)
+
+        return
+
+    ## ===================================
+    def update_linepp_pattern(self):
+        try:
+            ## If the current line index is equal to "max_idx" then reset it to zero.
+            if (self.linepp_current_idx >= self.linepp_max_idx):
+                self.linepp_current_idx = 0
+
+            ## Rezero all pixels before setting the new line pixels to 255.
+            self.pattern = zeros((self.Px,self.Py,3), 'uint8')
+            current_line_startpix = self.start_pix + (self.linepp_current_idx * self.linepp_stepsize)
+            current_line_endpix = current_line_startpix + self.linewidth
+
+            if (self.line_direction == 'vertical'):
+                self.pattern[:,current_line_startpix:current_line_endpix,:] = 255
+            elif (self.line_direction == 'horizontal'):
+                self.pattern[current_line_startpix:current_line_endpix,:,:] = 255
+
+            ## Send this image to the monitor/projector/SLM.
+            q_image = QImage(self.pattern.data, self.pattern.shape[1], self.pattern.shape[0], self.pattern.strides[0], QImage.Format_RGB888).copy()
+            pixmap = QPixmap.fromImage(q_image)
+            self.projector_win.update_image(pixmap)
+        except Exception as exc:
+            print(f'Failed. Exception is: {exc}')
+
+        #if not pixmap.isNull():
+        #    # Scale the image smoothly to fit the projector dimensions without distortion
+        #    scaled_pixmap = pixmap.scaled(self.projector_label.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        #    self.projector_win.update_image(scaled_pixmap)
+        #else:
+         #   self.outputbox.appendPlainText(f'Failed to update projector pattern at index={self.linepp_current_idx}')
+
+        self.linepp_current_idx += 1
+
+        return
+
+    ## ===================================
+    def collect_linepp_imageset(self):
+        file_dir = self.file_dir_editbox.text()
+        if file_dir and (file_dir[-1] not in ('/','\\')):
+            file_dir += '/'
+        file_prefix = self.file_prefix_editbox.text()
+        file_suffix = self.file_suffix_editbox.text()
+
+        self.linepp_current_idx = 0
+        for n in range(self.linepp_max_idx):
+            if self.abort_process:
+                self.abort_process = False
+                return
+            self.update_linepp_pattern()
+            self.timer.start(100)      ## similar to time.sleep(100) but doesn't block the GUI
+            img = self.capture_image(1)
+            self.timer.start(100)      ## similar to time.sleep(100) but doesn't block the GUI
+            if img is None:
+                self.outputbox.appendPlainText(f'Failed to collect an image!')
+                return
+            else:
+                self.image = img
+
+            filename = f'{file_dir}{file_prefix}_{self.linepp_current_idx:03}.{file_suffix}'
+            self.fileSave(filename)
+            #self.timer.start(100)      ## similar to time.sleep(100) but doesn't block the GUI
+            
+        ## Return to the phase zero position.
+        self.linepp_current_idx = 0
+        self.outputbox.appendPlainText(f'LPP image collection is complete.')
+
+        return
+
+    ## =============================
+    def keyPressEvent(self, event):
+        # Allow exiting the full screen slideshow easily using the Escape key
+        if event.key() == Qt.Key.Key_Escape:
+            self.abort_process = True
         return
 
     ## ===================================
@@ -1168,6 +1361,10 @@ class MainWindow(QMainWindow):
         self.lctf_wave_counter = 0          ## counter for which element of wavelist is the current one
 
         for wave_nm in self.lctf_wavelist:
+            if self.abort_process:
+                self.abort_process = False
+                return
+
             self.set_lctf_wavelength(wave_nm)
 
             ## Check image exposure time here.
@@ -1177,7 +1374,8 @@ class MainWindow(QMainWindow):
                 return
 
             self.outputbox.appendPlainText(f'{wave_nm}nm: set optimized exposure time to {self.exposure}ms')
-            time.sleep(0.2)
+            QApplication.processEvents()  ## Forces immediate UI redraw -- needed for updating outputbox when in a loop
+            self.timer(200)     ## delay for 200ms
 
             img = self.capture_image(1)
             if img is None:
@@ -1189,7 +1387,7 @@ class MainWindow(QMainWindow):
             ## Actually, I really should be saving the exposure time too, in order to keep track of changes.
             filename = f'{file_dir}{file_prefix}_{wave_nm:03}.{file_suffix}'
             self.fileSave(filename)
-            time.sleep(0.2)
+            self.timer(200)     ## delay for 200ms
 
         ## Return to the 550nm default wavelength.
         self.set_lctf_wavelength(550)
@@ -1205,7 +1403,7 @@ class MainWindow(QMainWindow):
         from device_k10cr1 import thorlabs_motor
 
         self.outputbox.appendPlainText(f'Initializing the motor.\nThis may take a minute...')
-        time.sleep(1.0)     ## Give time for the above message to appear before starting to initialize, else it shows up only after initializing is done
+        self.timer(1000)     ## delay for 1000ms
         try:
             self.k10cr1_motor_obj = thorlabs_motor()
         except Exception as err:
@@ -1231,6 +1429,10 @@ class MainWindow(QMainWindow):
         self.hurlbut_angles = arange(self.nangles) * self.angle_stepsize
 
         for a in self.hurlbut_angles:
+            if self.abort_process:
+                self.abort_process = False
+                return
+
             self.motor.move_to(a, blocking=True)
             #self.k10cr1_motor_obj.live_motion_monitor(a)
             img = self.capture_image(1)
@@ -1291,6 +1493,7 @@ if __name__ == '__main__':
     ##      /Desktop, /Root, /Pictures, /Documents
     mpl.rcParams["savefig.directory"] = 'C:/Users/root/Desktop/'    ## default location to save figures
     #clean_folders()
+    sys.excepthook = exception_hook
 
     ## Start the camera GUI.
     app = QApplication(sys.argv)
@@ -1305,7 +1508,7 @@ if __name__ == '__main__':
     this_w = int(0.95*rect.width())
     print('Available Size for GUI: %d x %d' % (this_w, this_h))
 
-    mw = MainWindow(gui_height=this_h, gui_width=this_w)
+    mw = MainWindow(app, gui_height=this_h, gui_width=this_w)
     mw.setWindowTitle('Interactive Full-Stokes Video Camera')
     mw.setMinimumSize(this_w, this_h)
     mw.show()
