@@ -26,15 +26,6 @@ Now you should be able to run ``flir_camera_interface.py`` file.
 ``flir_spin_library.py``: the library file, containing the scripts needed to get and set camera parameters.
 
 ---
-# Adding an auxiliary projector
-
-If a projector is connected to the computer at the same time as the FLIR camera, the computer treats it as a second display. In order to control the projector while running the camera, we use the ``slmpy`` package to display an image on the "second monitor" (the projector). Implementing this requires first pushing the ``Activate FPP`` button the FLIR camera GUI, which turns on its neighbor button ``Save FPP Dataset``, and then click on that now-active button. In order to customize what happens when you push that button, modify the ``collect_fpp_imageset()`` function. The install process for getting the projector device running is:
-
-    pip install --no-deps slmpy
-    conda install wxpython              ## I often have trouble getting conda to succeed here
-    pip install --no-deps wxpython      ## if the conda install doesn't work
-
----
 # Adding a Kurios liquid crystal tunable filter
 
 If a Kurios LCTF is connected to the computer at the same time as the FLIR camera, then we can interactively change the filter wavelength while collecting images. To do this, first click on the ``Activate LCTF`` button the FLIR camera GUI, which turns on its neighbor button ``Save LCTF Dataset``, and then click on that now-active button. In order to customize what happens when you push that button, modify the ``collect_lctf_imageset()`` function.
