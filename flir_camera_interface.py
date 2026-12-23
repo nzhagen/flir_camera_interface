@@ -1229,14 +1229,16 @@ class MainWindow(QMainWindow):
         self.activate_projector()
         self.linewidth = 10 #2          ## the width of the lines in projector pixels
         self.line_direction = ['vertical','horizontal'][0]
-        self.linepp_stepsize = 10 #10    ## how many pixels to step to the next line
+        self.linepp_stepsize = self.linewidth #10    ## how many pixels to step to the next line
         self.linepp_current_idx = 0
-        self.start_pix = 0
+        #self.start_pix = 0
+        self.start_pix = (self.Py//2) - self.linepp_stepsize * 50
 
-        if (self.line_direction == 'vertical'):
-            self.linepp_max_idx = -self.linewidth + int((self.Py - self.start_pix) / self.linepp_stepsize)
-        if (self.line_direction == 'horizontal'):
-            self.linepp_max_idx = -self.linewidth + int((self.Px - self.start_pix) / self.linepp_stepsize)
+        #if (self.line_direction == 'vertical'):
+        #    self.linepp_max_idx = -self.linewidth + int((self.Py - self.start_pix) / self.linepp_stepsize)
+        #if (self.line_direction == 'horizontal'):
+        #    self.linepp_max_idx = -self.linewidth + int((self.Px - self.start_pix) / self.linepp_stepsize)
+        self.linepp_max_idx = 100
 
         ## Make a set of coordinates for generating the fringe patterns for projection.
         self.outputbox.appendPlainText(f'Projecting an ({self.Px},{self.Py}) image.')
